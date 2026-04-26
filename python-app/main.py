@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import datetime, timedelta
 from io import BytesIO
 from uuid import uuid4
@@ -29,7 +30,7 @@ import requests
 
 TOKEN = "8734230638:AAGpRR72RnT5PxTHKBpJOnXhOmjHQ6Ix7gY"
 
-CURRENCIES = ["USD", "EUR", "UAH", "RUB", "GBP", "PLN"]
+CURRENCIES = ["USD", "EUR", "UAH", "RUB", "GBP", "PLN", "CNY", "KZT", "BYN"]
 
 CURRENCY_KEYWORDS = {
     "USD": ["usd", "dollar", "доллар", "долар", "бакс", "$"],
@@ -38,7 +39,19 @@ CURRENCY_KEYWORDS = {
     "RUB": ["rub", "рубл", "руб", "₽"],
     "GBP": ["gbp", "фунт", "£"],
     "PLN": ["pln", "злот", "zł"],
+    "CNY": ["cny", "yuan", "юан", "¥"],
+    "KZT": ["kzt", "tenge", "тенге", "тенгe", "₸"],
+    "BYN": ["byn", "br"],
 }
+
+MULTI_WORD_ALIASES = [
+    (re.compile(r"\bбелорусск\w*\s+руб\w*", re.IGNORECASE), "BYN"),
+    (re.compile(r"\bбел\s+руб\w*", re.IGNORECASE), "BYN"),
+    (re.compile(r"\bbelarusian\s+rubles?\b", re.IGNORECASE), "BYN"),
+    (re.compile(r"\bкитайск\w*\s+юан\w*", re.IGNORECASE), "CNY"),
+    (re.compile(r"\bchinese\s+yuan\b", re.IGNORECASE), "CNY"),
+    (re.compile(r"\bказахск\w*\s+тенг[еe]\b", re.IGNORECASE), "KZT"),
+]
 
 PREPOSITIONS_TO = {"в", "у", "до", "to", "на"}
 
@@ -64,6 +77,8 @@ def detect_currency(token: str):
 
 def parse_request(text: str):
     """Parse free-form text into (amount, from_currency, to_currency_or_None)."""
+    for pattern, code in MULTI_WORD_ALIASES:
+        text = pattern.sub(f" {code} ", text)
     text = text.replace(",", ".")
     raw_tokens = text.split()
     lower_tokens = [_normalize(t) for t in raw_tokens]
@@ -145,7 +160,7 @@ async def reply_with_conversion(message, amount: float, from_cur: str, to_cur: s
     await message.reply_text(build_conversion_text(amount, from_cur, rates, to_cur))
 
 
-CHART_SUPPORTED = ["USD", "EUR", "GBP", "PLN", "RUB"]
+CHART_SUPPORTED = ["USD", "EUR", "GBP", "PLN", "RUB", "CNY", "KZT", "BYN"]
 
 
 def fetch_nbu_history(currency: str, days: int = 30):
