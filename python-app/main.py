@@ -33,7 +33,11 @@ from telegram.ext import (
 )
 import requests
 
-TOKEN = "8734230638:AAGpRR72RnT5PxTHKBpJOnXhOmjHQ6Ix7gY"
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError(
+        "TELEGRAM_BOT_TOKEN is not set. Add it as a Replit Secret."
+    )
 
 CURRENCIES = ["USD", "EUR", "UAH", "RUB", "GBP", "PLN", "CNY", "KZT", "BYN"]
 
