@@ -15,6 +15,8 @@ from telegram import (
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
     InputTextMessageContent,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 from telegram.constants import MessageEntityType
 from telegram.ext import (
@@ -312,20 +314,77 @@ def _currency_keyboard():
     return InlineKeyboardMarkup(rows)
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    supported = " ".join(fmt_cur(c) for c in CURRENCIES)
-    welcome = (
-        "👋 Привет! Я Cloudy Bot 💱\n"
-        "Я помогу тебе конвертировать валюты в реальном времени!\n"
-        "\n"
-        "💡 Как пользоваться:\n"
-        "• Напиши: 20 евро в гривны\n"
-        "• Или выбери валюту кнопками ниже\n"
-        "• /chart EUR — график курса за 30 дней\n"
-        "\n"
-        f"Поддерживаю: {supported}"
+MENU_CONVERT = "💱 Конвертировать"
+MENU_CHART = "📈 График курса"
+MENU_RATES = "💹 Все курсы"
+MENU_HELP = "❓ Помощь"
+
+WELCOME_PHOTO_URL = (
+    "https://images.unsplash.com/photo-1580519542036-c47de6196ba5"
+    "?w=1200&q=80&auto=format&fit=crop"
+)
+
+
+def _main_menu_keyboard():
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(MENU_CONVERT), KeyboardButton(MENU_CHART)],
+            [KeyboardButton(MENU_RATES), KeyboardButton(MENU_HELP)],
+        ],
+        resize_keyboard=True,
     )
-    await update.message.reply_text(welcome, reply_markup=_currency_keyboard())
+
+
+HELP_TEXT = (
+    "❓ Помощь\n"
+    "\n"
+    "💡 Способы использования:\n"
+    "• Напиши: «20 евро в гривны»\n"
+    "• Напиши число — пересчитаю по выбранной валюте\n"
+    "• /chart EUR — график EUR → UAH за 30 дней\n"
+    "• /chart EUR USD — график пары EUR → USD\n"
+    "• В группах: @clouddytestbot 100 USD\n"
+    "• Inline в любом чате: @clouddytestbot 50 евро\n"
+    "\n"
+    f"Валюты: {' '.join(fmt_cur(c) for c in CURRENCIES)}"
+)
+
+
+async def _send_all_rates(message):
+    try:
+        rates = fetch_rates("UAH")
+    except Exception:
+        logging.exception("Failed to fetch rates")
+        await message.reply_text("❌ Не удалось получить курсы. Попробуй позже.")
+        return
+    lines = ["💹 Курсы к гривне (1 единица → UAH):", ""]
+    for cur in CURRENCIES:
+        if cur == "UAH" or cur not in rates or rates[cur] == 0:
+            continue
+        lines.append(f"  {fmt_cur(cur)}: {1 / rates[cur]:.4f} 🇺🇦UAH")
+    lines.append("")
+    lines.append("🕐 Курс реального времени")
+    await message.reply_text("\n".join(lines))
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    first_name = user.first_name if user and user.first_name else "друг"
+    supported = " ".join(fmt_cur(c) for c in CURRENCIES)
+
+    photo_caption = f"💱 Cloudy Bot — твой валютный помощник\n\nПоддерживаю: {supported}"
+    try:
+        await update.message.reply_photo(photo=WELCOME_PHOTO_URL, caption=photo_caption)
+    except Exception:
+        logging.exception("Failed to send welcome photo")
+
+    welcome = (
+        f"👋 Привет, {first_name}! Я Cloudy Bot 💱\n"
+        "Конвертирую валюты в реальном времени!\n"
+        "\n"
+        "Выбери что хочешь сделать:"
+    )
+    await update.message.reply_text(welcome, reply_markup=_main_menu_keyboard())
 
 
 async def currency_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -341,7 +400,29 @@ async def handle_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE
     if message is None or not message.text:
         return
 
-    amount, from_cur, to_cur = parse_request(message.text)
+    text = message.text.strip()
+
+    if text == MENU_CONVERT:
+        await message.reply_text(
+            "💱 Выбери исходную валюту:", reply_markup=_currency_keyboard()
+        )
+        return
+    if text == MENU_CHART:
+        await message.reply_text(
+            "📈 Используй команду:\n"
+            "• /chart EUR — график EUR → UAH за 30 дней\n"
+            "• /chart EUR USD — график пары EUR → USD\n"
+            f"\nДоступные валюты: {' '.join(fmt_cur(c) for c in CHART_SUPPORTED)} 🇺🇦UAH"
+        )
+        return
+    if text == MENU_RATES:
+        await _send_all_rates(message)
+        return
+    if text == MENU_HELP:
+        await message.reply_text(HELP_TEXT)
+        return
+
+    amount, from_cur, to_cur = parse_request(text)
 
     if amount is not None and from_cur is not None:
         await reply_with_conversion(message, amount, from_cur, to_cur)
