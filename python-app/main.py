@@ -23,20 +23,75 @@ TOKEN = "8734230638:AAGpRR72RnT5PxTHKBpJOnXhOmjHQ6Ix7gY"
 
 CURRENCIES = ["USD", "EUR", "UAH", "RUB", "GBP", "PLN"]
 
+CURRENCY_KEYWORDS = {
+    "USD": ["usd", "доллар", "долар", "бакс", "$"],
+    "EUR": ["eur", "евро", "євро", "€"],
+    "UAH": ["uah", "гривн", "гривен", "гривень", "грн", "₴"],
+    "RUB": ["rub", "рубл", "руб", "₽"],
+    "GBP": ["gbp", "фунт", "£"],
+    "PLN": ["pln", "злот", "zł"],
+}
 
-def parse_amount_and_currency(text: str):
+PREPOSITIONS_TO = {"в", "у", "до", "to", "на"}
+
+logging.basicConfig(level=logging.INFO)
+
+
+def _normalize(token: str) -> str:
+    return token.lower().strip(".,!?;:()[]{}\"'«»")
+
+
+def detect_currency(token: str):
+    t = _normalize(token)
+    if not t:
+        return None
+    for code, keywords in CURRENCY_KEYWORDS.items():
+        if t == code.lower():
+            return code
+        for kw in keywords:
+            if t.startswith(kw):
+                return code
+    return None
+
+
+def parse_request(text: str):
+    """Parse free-form text into (amount, from_currency, to_currency_or_None)."""
+    text = text.replace(",", ".")
+    raw_tokens = text.split()
+    lower_tokens = [_normalize(t) for t in raw_tokens]
+
     amount = None
-    from_cur = None
-    for part in text.replace(",", ".").split():
-        upper = part.upper()
-        if upper in CURRENCIES:
-            from_cur = upper
-            continue
+    for tok in raw_tokens:
         try:
-            amount = float(part)
+            amount = float(tok.strip(".,"))
+            break
         except ValueError:
             continue
-    return amount, from_cur
+
+    consumed = set()
+    to_cur = None
+    for i, tok in enumerate(lower_tokens):
+        if tok in PREPOSITIONS_TO:
+            for j in range(i + 1, len(lower_tokens)):
+                cand = detect_currency(lower_tokens[j])
+                if cand:
+                    to_cur = cand
+                    consumed.add(i)
+                    consumed.add(j)
+                    break
+            if to_cur:
+                break
+
+    from_cur = None
+    for i, tok in enumerate(lower_tokens):
+        if i in consumed:
+            continue
+        cand = detect_currency(tok)
+        if cand:
+            from_cur = cand
+            break
+
+    return amount, from_cur, to_cur
 
 
 def message_mentions_bot(message, bot_username: str) -> bool:
@@ -49,20 +104,14 @@ def message_mentions_bot(message, bot_username: str) -> bool:
             return True
     return False
 
-logging.basicConfig(level=logging.INFO)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [[InlineKeyboardButton(c, callback_data=f"from_{c}")] for c in CURRENCIES]
-    await update.message.reply_text("💱 Выбери валюту:", reply_markup=InlineKeyboardMarkup(keyboard))
-
-async def currency_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    currency = query.data.replace("from_", "")
-    context.user_data["from_currency"] = currency
-    await query.edit_message_text(f"✅ Выбрано: {currency}\n\nВведи сумму:")
-
-def build_conversion_text(amount: float, from_cur: str, rates: dict) -> str:
+def build_conversion_text(amount: float, from_cur: str, rates: dict, to_cur: str | None = None) -> str:
+    if to_cur and to_cur in rates:
+        converted = amount * rates[to_cur]
+        return (
+            f"💰 {amount} {from_cur} = {converted:.2f} {to_cur}\n"
+            f"🕐 Курс реального времени"
+        )
     lines = [f"💰 {amount} {from_cur} =", ""]
     for cur in CURRENCIES:
         if cur != from_cur and cur in rates:
@@ -72,22 +121,60 @@ def build_conversion_text(amount: float, from_cur: str, rates: dict) -> str:
     return "\n".join(lines)
 
 
-async def handle_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if "from_currency" not in context.user_data:
-        await update.message.reply_text("Сначала нажми /start")
-        return
-    try:
-        amount = float(update.message.text.replace(",", "."))
-    except ValueError:
-        await update.message.reply_text("❌ Введи число, например: 40")
-        return
-    from_cur = context.user_data["from_currency"]
-    response = requests.get(f"https://open.er-api.com/v6/latest/{from_cur}")
+def fetch_rates(from_cur: str):
+    response = requests.get(f"https://open.er-api.com/v6/latest/{from_cur}", timeout=10)
     data = response.json()
-    rates = data["rates"]
-    await update.message.reply_text(build_conversion_text(amount, from_cur, rates))
+    return data["rates"]
+
+
+async def reply_with_conversion(message, amount: float, from_cur: str, to_cur: str | None):
+    try:
+        rates = fetch_rates(from_cur)
+    except Exception:
+        logging.exception("Failed to fetch rates")
+        await message.reply_text("❌ Не удалось получить курс валют. Попробуй позже.")
+        return
+    await message.reply_text(build_conversion_text(amount, from_cur, rates, to_cur))
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton(c, callback_data=f"from_{c}")] for c in CURRENCIES]
-    await update.message.reply_text("Конвертировать ещё?", reply_markup=InlineKeyboardMarkup(keyboard))
+    await update.message.reply_text("💱 Выбери валюту:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def currency_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    currency = query.data.replace("from_", "")
+    context.user_data["from_currency"] = currency
+    await query.edit_message_text(f"✅ Выбрано: {currency}\n\nВведи сумму:")
+
+
+async def handle_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if message is None or not message.text:
+        return
+
+    amount, from_cur, to_cur = parse_request(message.text)
+
+    if amount is not None and from_cur is not None:
+        await reply_with_conversion(message, amount, from_cur, to_cur)
+        return
+
+    if amount is not None and "from_currency" in context.user_data:
+        stored = context.user_data["from_currency"]
+        await reply_with_conversion(message, amount, stored, to_cur)
+        keyboard = [[InlineKeyboardButton(c, callback_data=f"from_{c}")] for c in CURRENCIES]
+        await message.reply_text(
+            "Конвертировать ещё?", reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return
+
+    if "from_currency" not in context.user_data:
+        await message.reply_text("Сначала нажми /start или напиши, например: 20 евро в гривны")
+        return
+
+    await message.reply_text("❌ Введи число, например: 40")
 
 
 async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -100,27 +187,33 @@ async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     cleaned = message.text.replace(f"@{bot_username}", " ")
-    amount, from_cur = parse_amount_and_currency(cleaned)
+    amount, from_cur, to_cur = parse_request(cleaned)
 
     if amount is None or from_cur is None:
         await message.reply_text(
-            "❌ Формат: @" + bot_username + " 20 EUR\n"
-            "Доступные валюты: " + ", ".join(CURRENCIES)
+            f"❌ Формат: @{bot_username} 20 евро в гривны\n"
+            f"Доступные валюты: {', '.join(CURRENCIES)}"
         )
         return
 
-    try:
-        response = requests.get(
-            f"https://open.er-api.com/v6/latest/{from_cur}", timeout=10
-        )
-        data = response.json()
-        rates = data["rates"]
-    except Exception:
-        logging.exception("Failed to fetch rates")
-        await message.reply_text("❌ Не удалось получить курс валют. Попробуй позже.")
+    await reply_with_conversion(message, amount, from_cur, to_cur)
+
+
+async def handle_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if message is None or not message.text:
         return
 
-    await message.reply_text(build_conversion_text(amount, from_cur, rates))
+    bot_username = context.bot.username
+    if message_mentions_bot(message, bot_username):
+        return
+
+    amount, from_cur, to_cur = parse_request(message.text)
+    if amount is None or from_cur is None:
+        return
+
+    await reply_with_conversion(message, amount, from_cur, to_cur)
+
 
 async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query.query.strip()
@@ -130,9 +223,9 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineQueryResultArticle(
                     id=str(uuid4()),
                     title="Введи сумму и валюту",
-                    description="Например: 20 EUR или 100 UAH",
+                    description="Например: 20 евро или 100 UAH в евро",
                     input_message_content=InputTextMessageContent(
-                        "Используй формат: 20 EUR"
+                        "Используй формат: 20 евро в гривны"
                     ),
                 )
             ],
@@ -140,18 +233,7 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    parts = query.replace(",", ".").split()
-    amount = None
-    from_cur = None
-    for part in parts:
-        upper = part.upper()
-        if upper in CURRENCIES:
-            from_cur = upper
-        else:
-            try:
-                amount = float(part)
-            except ValueError:
-                continue
+    amount, from_cur, to_cur = parse_request(query)
 
     if amount is None or from_cur is None:
         await update.inline_query.answer(
@@ -159,9 +241,9 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineQueryResultArticle(
                     id=str(uuid4()),
                     title="❌ Неверный формат",
-                    description="Введи сумму и валюту, например: 20 EUR",
+                    description="Введи сумму и валюту, например: 20 евро",
                     input_message_content=InputTextMessageContent(
-                        "Используй формат: 20 EUR"
+                        "Используй формат: 20 евро в гривны"
                     ),
                 )
             ],
@@ -170,9 +252,7 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        response = requests.get(f"https://open.er-api.com/v6/latest/{from_cur}", timeout=10)
-        data = response.json()
-        rates = data["rates"]
+        rates = fetch_rates(from_cur)
     except Exception as e:
         logging.exception("Failed to fetch rates")
         await update.inline_query.answer(
@@ -191,22 +271,36 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     results = []
+
+    if to_cur and to_cur in rates:
+        converted = amount * rates[to_cur]
+        results.append(
+            InlineQueryResultArticle(
+                id=str(uuid4()),
+                title=f"{converted:.2f} {to_cur}",
+                description=f"{amount} {from_cur} → {to_cur}",
+                input_message_content=InputTextMessageContent(
+                    f"💰 {amount} {from_cur} = {converted:.2f} {to_cur}\n"
+                    f"🕐 Курс реального времени"
+                ),
+            )
+        )
+
     summary_lines = [f"💰 {amount} {from_cur} ="]
     for cur in CURRENCIES:
         if cur == from_cur or cur not in rates:
             continue
         converted = amount * rates[cur]
         summary_lines.append(f"  {cur}: {converted:.2f}")
-        message_text = (
-            f"💰 {amount} {from_cur} = {converted:.2f} {cur}\n"
-            f"🕐 Курс реального времени"
-        )
         results.append(
             InlineQueryResultArticle(
                 id=str(uuid4()),
                 title=f"{converted:.2f} {cur}",
                 description=f"{amount} {from_cur} → {cur}",
-                input_message_content=InputTextMessageContent(message_text),
+                input_message_content=InputTextMessageContent(
+                    f"💰 {amount} {from_cur} = {converted:.2f} {cur}\n"
+                    f"🕐 Курс реального времени"
+                ),
             )
         )
 
@@ -224,6 +318,7 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.inline_query.answer(results, cache_time=1)
 
+
 def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -237,11 +332,18 @@ def main():
     )
     app.add_handler(
         MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS,
+            handle_group_text,
+        )
+    )
+    app.add_handler(
+        MessageHandler(
             filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-            handle_amount,
+            handle_private_text,
         )
     )
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
