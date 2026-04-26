@@ -55,6 +55,22 @@ MULTI_WORD_ALIASES = [
 
 PREPOSITIONS_TO = {"в", "у", "до", "to", "на"}
 
+FLAGS = {
+    "USD": "🇺🇸",
+    "EUR": "🇪🇺",
+    "UAH": "🇺🇦",
+    "RUB": "🇷🇺",
+    "GBP": "🇬🇧",
+    "PLN": "🇵🇱",
+    "CNY": "🇨🇳",
+    "KZT": "🇰🇿",
+    "BYN": "🇧🇾",
+}
+
+
+def fmt_cur(code: str) -> str:
+    return f"{FLAGS.get(code, '')}{code}"
+
 logging.basicConfig(level=logging.INFO)
 
 
@@ -132,13 +148,13 @@ def build_conversion_text(amount: float, from_cur: str, rates: dict, to_cur: str
     if to_cur and to_cur in rates:
         converted = amount * rates[to_cur]
         return (
-            f"💰 {amount} {from_cur} = {converted:.2f} {to_cur}\n"
+            f"💰 {amount} {fmt_cur(from_cur)} = {converted:.2f} {fmt_cur(to_cur)}\n"
             f"🕐 Курс реального времени"
         )
-    lines = [f"💰 {amount} {from_cur} =", ""]
+    lines = [f"💰 {amount} {fmt_cur(from_cur)} =", ""]
     for cur in CURRENCIES:
         if cur != from_cur and cur in rates:
-            lines.append(f"  {cur}: {amount * rates[cur]:.2f}")
+            lines.append(f"  {fmt_cur(cur)}: {amount * rates[cur]:.2f}")
     lines.append("")
     lines.append("🕐 Курс реального времени")
     return "\n".join(lines)
@@ -276,7 +292,7 @@ async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buf = render_chart(source, target, series)
     rates = [r for _, r in series]
     caption = (
-        f"📈 {source} → {target} (30 дней)\n"
+        f"📈 {fmt_cur(source)} → {fmt_cur(target)} (30 дней)\n"
         f"Текущий: {rates[-1]:.4f}\n"
         f"Мин: {min(rates):.4f}   Макс: {max(rates):.4f}\n"
         f"Источник: НБУ"
@@ -284,9 +300,32 @@ async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_photo(photo=buf, caption=caption)
 
 
+def _currency_keyboard():
+    rows, row = [], []
+    for c in CURRENCIES:
+        row.append(InlineKeyboardButton(f"{FLAGS.get(c, '')} {c}", callback_data=f"from_{c}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [[InlineKeyboardButton(c, callback_data=f"from_{c}")] for c in CURRENCIES]
-    await update.message.reply_text("💱 Выбери валюту:", reply_markup=InlineKeyboardMarkup(keyboard))
+    supported = " ".join(fmt_cur(c) for c in CURRENCIES)
+    welcome = (
+        "👋 Привет! Я Cloudy Bot 💱\n"
+        "Я помогу тебе конвертировать валюты в реальном времени!\n"
+        "\n"
+        "💡 Как пользоваться:\n"
+        "• Напиши: 20 евро в гривны\n"
+        "• Или выбери валюту кнопками ниже\n"
+        "• /chart EUR — график курса за 30 дней\n"
+        "\n"
+        f"Поддерживаю: {supported}"
+    )
+    await update.message.reply_text(welcome, reply_markup=_currency_keyboard())
 
 
 async def currency_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -294,7 +333,7 @@ async def currency_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     currency = query.data.replace("from_", "")
     context.user_data["from_currency"] = currency
-    await query.edit_message_text(f"✅ Выбрано: {currency}\n\nВведи сумму:")
+    await query.edit_message_text(f"✅ Выбрано: {fmt_cur(currency)}\n\nВведи сумму:")
 
 
 async def handle_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -311,9 +350,8 @@ async def handle_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE
     if amount is not None and "from_currency" in context.user_data:
         stored = context.user_data["from_currency"]
         await reply_with_conversion(message, amount, stored, to_cur)
-        keyboard = [[InlineKeyboardButton(c, callback_data=f"from_{c}")] for c in CURRENCIES]
         await message.reply_text(
-            "Конвертировать ещё?", reply_markup=InlineKeyboardMarkup(keyboard)
+            "Конвертировать ещё?", reply_markup=_currency_keyboard()
         )
         return
 
@@ -339,7 +377,7 @@ async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if amount is None or from_cur is None:
         await message.reply_text(
             f"❌ Формат: @{bot_username} 20 евро в гривны\n"
-            f"Доступные валюты: {', '.join(CURRENCIES)}"
+            f"Доступные валюты: {' '.join(fmt_cur(c) for c in CURRENCIES)}"
         )
         return
 
@@ -424,28 +462,28 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         results.append(
             InlineQueryResultArticle(
                 id=str(uuid4()),
-                title=f"{converted:.2f} {to_cur}",
-                description=f"{amount} {from_cur} → {to_cur}",
+                title=f"{converted:.2f} {fmt_cur(to_cur)}",
+                description=f"{amount} {fmt_cur(from_cur)} → {fmt_cur(to_cur)}",
                 input_message_content=InputTextMessageContent(
-                    f"💰 {amount} {from_cur} = {converted:.2f} {to_cur}\n"
+                    f"💰 {amount} {fmt_cur(from_cur)} = {converted:.2f} {fmt_cur(to_cur)}\n"
                     f"🕐 Курс реального времени"
                 ),
             )
         )
 
-    summary_lines = [f"💰 {amount} {from_cur} ="]
+    summary_lines = [f"💰 {amount} {fmt_cur(from_cur)} ="]
     for cur in CURRENCIES:
         if cur == from_cur or cur not in rates:
             continue
         converted = amount * rates[cur]
-        summary_lines.append(f"  {cur}: {converted:.2f}")
+        summary_lines.append(f"  {fmt_cur(cur)}: {converted:.2f}")
         results.append(
             InlineQueryResultArticle(
                 id=str(uuid4()),
-                title=f"{converted:.2f} {cur}",
-                description=f"{amount} {from_cur} → {cur}",
+                title=f"{converted:.2f} {fmt_cur(cur)}",
+                description=f"{amount} {fmt_cur(from_cur)} → {fmt_cur(cur)}",
                 input_message_content=InputTextMessageContent(
-                    f"💰 {amount} {from_cur} = {converted:.2f} {cur}\n"
+                    f"💰 {amount} {fmt_cur(from_cur)} = {converted:.2f} {fmt_cur(cur)}\n"
                     f"🕐 Курс реального времени"
                 ),
             )
