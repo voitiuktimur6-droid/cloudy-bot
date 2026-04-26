@@ -7,6 +7,7 @@ from telegram import (
     InlineQueryResultArticle,
     InputTextMessageContent,
 )
+from telegram.constants import MessageEntityType
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -22,6 +23,32 @@ TOKEN = "8734230638:AAGpRR72RnT5PxTHKBpJOnXhOmjHQ6Ix7gY"
 
 CURRENCIES = ["USD", "EUR", "UAH", "RUB", "GBP", "PLN"]
 
+
+def parse_amount_and_currency(text: str):
+    amount = None
+    from_cur = None
+    for part in text.replace(",", ".").split():
+        upper = part.upper()
+        if upper in CURRENCIES:
+            from_cur = upper
+            continue
+        try:
+            amount = float(part)
+        except ValueError:
+            continue
+    return amount, from_cur
+
+
+def message_mentions_bot(message, bot_username: str) -> bool:
+    if not message or not message.text:
+        return False
+    entities = message.parse_entities(types=[MessageEntityType.MENTION])
+    handle = f"@{bot_username}".lower()
+    for value in entities.values():
+        if value.lower() == handle:
+            return True
+    return False
+
 logging.basicConfig(level=logging.INFO)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -34,6 +61,16 @@ async def currency_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     currency = query.data.replace("from_", "")
     context.user_data["from_currency"] = currency
     await query.edit_message_text(f"✅ Выбрано: {currency}\n\nВведи сумму:")
+
+def build_conversion_text(amount: float, from_cur: str, rates: dict) -> str:
+    lines = [f"💰 {amount} {from_cur} =", ""]
+    for cur in CURRENCIES:
+        if cur != from_cur and cur in rates:
+            lines.append(f"  {cur}: {amount * rates[cur]:.2f}")
+    lines.append("")
+    lines.append("🕐 Курс реального времени")
+    return "\n".join(lines)
+
 
 async def handle_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "from_currency" not in context.user_data:
@@ -48,15 +85,42 @@ async def handle_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     response = requests.get(f"https://open.er-api.com/v6/latest/{from_cur}")
     data = response.json()
     rates = data["rates"]
-    result = f"💰 {amount} {from_cur} =\n\n"
-    for cur in CURRENCIES:
-        if cur != from_cur:
-            converted = amount * rates[cur]
-            result += f"  {cur}: {converted:.2f}\n"
-    result += "\n🕐 Курс реального времени"
-    await update.message.reply_text(result)
+    await update.message.reply_text(build_conversion_text(amount, from_cur, rates))
     keyboard = [[InlineKeyboardButton(c, callback_data=f"from_{c}")] for c in CURRENCIES]
     await update.message.reply_text("Конвертировать ещё?", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if message is None or not message.text:
+        return
+
+    bot_username = context.bot.username
+    if not message_mentions_bot(message, bot_username):
+        return
+
+    cleaned = message.text.replace(f"@{bot_username}", " ")
+    amount, from_cur = parse_amount_and_currency(cleaned)
+
+    if amount is None or from_cur is None:
+        await message.reply_text(
+            "❌ Формат: @" + bot_username + " 20 EUR\n"
+            "Доступные валюты: " + ", ".join(CURRENCIES)
+        )
+        return
+
+    try:
+        response = requests.get(
+            f"https://open.er-api.com/v6/latest/{from_cur}", timeout=10
+        )
+        data = response.json()
+        rates = data["rates"]
+    except Exception:
+        logging.exception("Failed to fetch rates")
+        await message.reply_text("❌ Не удалось получить курс валют. Попробуй позже.")
+        return
+
+    await message.reply_text(build_conversion_text(amount, from_cur, rates))
 
 async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query.query.strip()
@@ -165,7 +229,18 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(currency_selected))
     app.add_handler(InlineQueryHandler(inline_query))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_amount))
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & filters.Entity(MessageEntityType.MENTION),
+            handle_mention,
+        )
+    )
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+            handle_amount,
+        )
+    )
     app.run_polling()
 
 if __name__ == "__main__":
