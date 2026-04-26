@@ -1,9 +1,12 @@
 import logging
+import os
 import re
 from datetime import datetime, timedelta
 from io import BytesIO
+from threading import Thread
 from uuid import uuid4
 
+from flask import Flask
 import matplotlib
 
 matplotlib.use("Agg")
@@ -585,7 +588,31 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.inline_query.answer(results, cache_time=1)
 
 
+keep_alive_app = Flask(__name__)
+
+
+@keep_alive_app.route("/")
+def keep_alive_root():
+    return "Cloudy Bot is alive 💱", 200
+
+
+@keep_alive_app.route("/health")
+def keep_alive_health():
+    return {"status": "ok", "bot": "@clouddytestbot"}, 200
+
+
+def run_keep_alive():
+    port = int(os.environ.get("PORT", "5000"))
+    keep_alive_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
+def keep_alive():
+    thread = Thread(target=run_keep_alive, daemon=True, name="keep-alive")
+    thread.start()
+
+
 def main():
+    keep_alive()
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("chart", chart_command))
