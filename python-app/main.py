@@ -186,16 +186,16 @@ def fetch_nbu_history(currency: str, days: int = 30):
     return series
 
 
-def render_chart(currency: str, series):
+def render_chart(source: str, target: str, series):
     dates = [d for d, _ in series]
     rates = [r for _, r in series]
 
     fig, ax = plt.subplots(figsize=(10, 5))
     ax.plot(dates, rates, marker="o", linewidth=2, color="#2a6df4")
     ax.fill_between(dates, rates, min(rates), alpha=0.15, color="#2a6df4")
-    ax.set_title(f"{currency} → UAH за 30 дней", fontsize=14, fontweight="bold")
+    ax.set_title(f"{source} → {target} за 30 дней", fontsize=14, fontweight="bold")
     ax.set_xlabel("Дата")
-    ax.set_ylabel(f"1 {currency} в UAH")
+    ax.set_ylabel(f"1 {source} в {target}")
     ax.grid(True, alpha=0.3)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
     fig.autofmt_xdate()
@@ -208,30 +208,62 @@ def render_chart(currency: str, series):
     return buf
 
 
+def build_cross_series(source: str, target: str, days: int = 30):
+    """Series of (date, source_in_target_units) using NBU UAH rates."""
+    if source == target:
+        return []
+    if source == "UAH" and target == "UAH":
+        return []
+    if target == "UAH":
+        return fetch_nbu_history(source, days=days)
+    if source == "UAH":
+        target_series = fetch_nbu_history(target, days=days)
+        return [(d, 1.0 / r) for d, r in target_series if r > 0]
+    source_series = dict(fetch_nbu_history(source, days=days))
+    target_series = dict(fetch_nbu_history(target, days=days))
+    common = sorted(set(source_series) & set(target_series))
+    return [
+        (d, source_series[d] / target_series[d])
+        for d in common
+        if target_series[d] > 0
+    ]
+
+
+def _resolve_chart_currency(arg: str) -> str:
+    detected = detect_currency(arg)
+    if detected:
+        return detected
+    return arg.upper()
+
+
 async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(
-            "Использование: /chart EUR\n"
-            f"Доступные валюты: {', '.join(CHART_SUPPORTED)}"
+            "Использование: /chart EUR  или  /chart EUR USD\n"
+            f"Доступные валюты: {', '.join(CHART_SUPPORTED)}, UAH"
         )
         return
 
-    currency = context.args[0].upper()
-    detected = detect_currency(context.args[0])
-    if detected:
-        currency = detected
+    source = _resolve_chart_currency(context.args[0])
+    target = _resolve_chart_currency(context.args[1]) if len(context.args) >= 2 else "UAH"
 
-    if currency not in CHART_SUPPORTED:
-        await update.message.reply_text(
-            f"❌ {currency} не поддерживается для графика.\n"
-            f"Доступные валюты: {', '.join(CHART_SUPPORTED)}"
-        )
+    if source == target:
+        await update.message.reply_text("❌ Валюты должны быть разными.")
         return
+
+    allowed = set(CHART_SUPPORTED) | {"UAH"}
+    for code in (source, target):
+        if code not in allowed:
+            await update.message.reply_text(
+                f"❌ {code} не поддерживается для графика.\n"
+                f"Доступные валюты: {', '.join(CHART_SUPPORTED)}, UAH"
+            )
+            return
 
     await update.message.chat.send_action("upload_photo")
 
     try:
-        series = fetch_nbu_history(currency, days=30)
+        series = build_cross_series(source, target, days=30)
     except Exception:
         logging.exception("Failed to fetch NBU history")
         await update.message.reply_text("❌ Не удалось получить историю курсов.")
@@ -241,10 +273,10 @@ async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Нет данных за этот период.")
         return
 
-    buf = render_chart(currency, series)
+    buf = render_chart(source, target, series)
     rates = [r for _, r in series]
     caption = (
-        f"📈 {currency} → UAH (30 дней)\n"
+        f"📈 {source} → {target} (30 дней)\n"
         f"Текущий: {rates[-1]:.4f}\n"
         f"Мин: {min(rates):.4f}   Макс: {max(rates):.4f}\n"
         f"Источник: НБУ"
