@@ -1,5 +1,13 @@
 import logging
+from datetime import datetime, timedelta
+from io import BytesIO
 from uuid import uuid4
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -135,6 +143,98 @@ async def reply_with_conversion(message, amount: float, from_cur: str, to_cur: s
         await message.reply_text("❌ Не удалось получить курс валют. Попробуй позже.")
         return
     await message.reply_text(build_conversion_text(amount, from_cur, rates, to_cur))
+
+
+CHART_SUPPORTED = ["USD", "EUR", "GBP", "PLN", "RUB"]
+
+
+def fetch_nbu_history(currency: str, days: int = 30):
+    end = datetime.utcnow().date()
+    start = end - timedelta(days=days)
+    url = (
+        "https://bank.gov.ua/NBU_Exchange/exchange_site"
+        f"?start={start.strftime('%Y%m%d')}&end={end.strftime('%Y%m%d')}"
+        f"&valcode={currency}&sort=exchangedate&order=asc&json"
+    )
+    response = requests.get(url, timeout=15)
+    response.raise_for_status()
+    rows = response.json()
+    series = []
+    for row in rows:
+        try:
+            day = datetime.strptime(row["exchangedate"], "%d.%m.%Y")
+            rate = float(row["rate"])
+        except (KeyError, ValueError):
+            continue
+        series.append((day, rate))
+    series.sort(key=lambda item: item[0])
+    return series
+
+
+def render_chart(currency: str, series):
+    dates = [d for d, _ in series]
+    rates = [r for _, r in series]
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(dates, rates, marker="o", linewidth=2, color="#2a6df4")
+    ax.fill_between(dates, rates, min(rates), alpha=0.15, color="#2a6df4")
+    ax.set_title(f"{currency} → UAH за 30 дней", fontsize=14, fontweight="bold")
+    ax.set_xlabel("Дата")
+    ax.set_ylabel(f"1 {currency} в UAH")
+    ax.grid(True, alpha=0.3)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
+    fig.autofmt_xdate()
+    fig.tight_layout()
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=120)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text(
+            "Использование: /chart EUR\n"
+            f"Доступные валюты: {', '.join(CHART_SUPPORTED)}"
+        )
+        return
+
+    currency = context.args[0].upper()
+    detected = detect_currency(context.args[0])
+    if detected:
+        currency = detected
+
+    if currency not in CHART_SUPPORTED:
+        await update.message.reply_text(
+            f"❌ {currency} не поддерживается для графика.\n"
+            f"Доступные валюты: {', '.join(CHART_SUPPORTED)}"
+        )
+        return
+
+    await update.message.chat.send_action("upload_photo")
+
+    try:
+        series = fetch_nbu_history(currency, days=30)
+    except Exception:
+        logging.exception("Failed to fetch NBU history")
+        await update.message.reply_text("❌ Не удалось получить историю курсов.")
+        return
+
+    if not series:
+        await update.message.reply_text("❌ Нет данных за этот период.")
+        return
+
+    buf = render_chart(currency, series)
+    rates = [r for _, r in series]
+    caption = (
+        f"📈 {currency} → UAH (30 дней)\n"
+        f"Текущий: {rates[-1]:.4f}\n"
+        f"Мин: {min(rates):.4f}   Макс: {max(rates):.4f}\n"
+        f"Источник: НБУ"
+    )
+    await update.message.reply_photo(photo=buf, caption=caption)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -322,6 +422,7 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("chart", chart_command))
     app.add_handler(CallbackQueryHandler(currency_selected))
     app.add_handler(InlineQueryHandler(inline_query))
     app.add_handler(
